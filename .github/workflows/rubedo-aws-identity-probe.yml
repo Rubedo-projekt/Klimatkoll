@@ -1,0 +1,79 @@
+name: Rubedo AWS identity probe
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  identity-only:
+    if: github.ref == 'refs/heads/main'
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    env:
+      AWS_DEFAULT_REGION: eu-north-1
+      AWS_EC2_METADATA_DISABLED: 'true'
+      AWS_PAGER: ''
+      RUBEDO_ACCOUNT: ${{ secrets.RUBEDO_PROBE_ACCOUNT_ID }}
+      RUBEDO_REPO: ${{ github.repository }}
+      RUBEDO_SUBJECT: "repo:Rubedo-projekt@358843085/Klimatkoll@1464535818:ref:refs/heads/main"
+    steps:
+      - name: Verify own role, deny IAM and role chaining
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE AWS_ROLE_ARN AWS_WEB_IDENTITY_TOKEN_FILE
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          export HOME="$temp" AWS_CONFIG_FILE="$temp/config" AWS_SHARED_CREDENTIALS_FILE="$temp/credentials" RUBEDO_TEMP="$temp"
+          python3 - <<'PYCODE'
+          import base64,json,os,re,subprocess,urllib.request,urllib.parse
+          def fail(message): raise SystemExit("FAIL: "+message)
+          def call(args,env=None):
+              try: return subprocess.run(["aws",*args,"--output","json"],env=env,capture_output=True,text=True,timeout=45)
+              except FileNotFoundError: fail("AWS CLI unavailable")
+              except subprocess.TimeoutExpired: fail("AWS CLI timeout")
+          def code(result):
+              m=re.search(r"An error occurred \(([A-Za-z0-9_]+)\)",result.stderr)
+              return m.group(1) if m else "unclassified CLI error"
+          account=os.environ["RUBEDO_ACCOUNT"]
+          repo=os.environ["RUBEDO_REPO"]
+          if not re.fullmatch(r"[0-9]{12}",account) or not re.fullmatch(r"Rubedo-projekt/[A-Za-z0-9._-]+",repo): fail("unexpected repository configuration")
+          own="RubedoOidcProbe-"+repo.split("/")[1].lower()
+          u=urllib.parse.urlsplit(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"])
+          if u.scheme!="https" or not u.hostname or not u.hostname.endswith(".actions.githubusercontent.com"): fail("unexpected GitHub OIDC endpoint")
+          params=[(k,v) for k,v in urllib.parse.parse_qsl(u.query,keep_blank_values=True) if k!="audience"]+[("audience","sts.amazonaws.com")]
+          req=urllib.request.Request(urllib.parse.urlunsplit(u._replace(query=urllib.parse.urlencode(params))),headers={"Authorization":"Bearer "+os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+          try:
+              with urllib.request.urlopen(req,timeout=15) as response: token=json.load(response)["value"]
+              payload=token.split(".")[1]
+              claims=json.loads(base64.urlsafe_b64decode(payload+"="*(-len(payload)%4)))
+          except Exception: fail("GitHub token retrieval or decoding")
+          if claims.get("iss")!="https://token.actions.githubusercontent.com": fail("issuer claim mismatch")
+          if claims.get("aud")!="sts.amazonaws.com": fail("audience claim mismatch")
+          if claims.get("sub")!=os.environ["RUBEDO_SUBJECT"]: fail("subject claim mismatch")
+          print("PASS: expected issuer, audience and subject")
+          tokenfile=os.path.join(os.environ["RUBEDO_TEMP"],"token")
+          with open(tokenfile,"x") as f: f.write(token)
+          session="rubedo-probe-"+os.environ["GITHUB_RUN_ID"]
+          def assume(role):
+              return call(["sts","assume-role-with-web-identity","--no-sign-request","--role-arn",f"arn:aws:iam::{account}:role/rubedo/oidc-probe/{role}","--role-session-name",session,"--web-identity-token","file://"+tokenfile,"--duration-seconds","900"])
+          result=assume(own)
+          if result.returncode: fail("own role exchange: "+code(result))
+          print("PASS: own role exchange")
+          try:
+              credentials=json.loads(result.stdout)["Credentials"]
+              env=dict(os.environ,AWS_ACCESS_KEY_ID=credentials["AccessKeyId"],AWS_SECRET_ACCESS_KEY=credentials["SecretAccessKey"],AWS_SESSION_TOKEN=credentials["SessionToken"])
+          except Exception: fail("unexpected STS response")
+          result=call(["sts","get-caller-identity"],env)
+          if result.returncode: fail("identity lookup: "+code(result))
+          identity=json.loads(result.stdout)
+          if identity["Account"]!=account or identity["Arn"]!=f"arn:aws:sts::{account}:assumed-role/{own}/{session}": fail("identity mismatch")
+          print("PASS: exact own AWS identity")
+          result=call(["iam","list-roles","--max-items","1"],env)
+          if not result.returncode or code(result) not in ("AccessDenied","AccessDeniedException"): fail("negative IAM test inconclusive")
+          print("PASS: IAM read denied")
+          result=call(["sts","assume-role","--role-arn",f"arn:aws:iam::{account}:role/rubedo/oidc-probe/{own}","--role-session-name","negative-probe"],env)
+          if not result.returncode or code(result) not in ("AccessDenied","AccessDeniedException"): fail("negative role-chaining test inconclusive")
+          print("PASS: role chaining denied")
+          PYCODE
